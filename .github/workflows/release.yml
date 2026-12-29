@@ -1,0 +1,461 @@
+name: Release
+
+# Automated semantic-release pipeline.
+#
+# Flow:
+#   1. release-version : Python Semantic Release computes the next version from
+#                        conventional commits, rewrites the version files
+#                        (neonize/__init__.py, neonize/download.py,
+#                        goneonize/version.go), generates CHANGELOG.md, commits,
+#                        tags and creates the GitHub Release.
+#   2. changes         : detects whether goneonize/** changed since the previous
+#                        release tag. If not, prebuilt shared libraries are
+#                        downloaded from that release instead of being rebuilt.
+#   3. android/cross/darwin : build shared libraries (only when goneonize
+#                        changed) and platform wheels for every target.
+#   4. publish         : uploads all artifacts to the GitHub Release created in
+#                        step 1 and publishes the package to PyPI (single job).
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: release-master
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-version:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.psr.outputs.release }}
+      version: ${{ steps.psr.outputs.version }}
+      tag: ${{ steps.psr.outputs.tag }}
+      previous_tag: ${{ steps.previous_tag.outputs.previous_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          token: ${{ secrets.PAT || github.token }}
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Ensure baseline SemVer tag exists (one-time bootstrap)
+        run: |
+          if ! git ls-remote --tags origin | grep -qE 'refs/tags/[0-9]+\.[0-9]+\.[0-9]+$'; then
+            git tag 0.4.3
+            git push origin 0.4.3
+            echo "Bootstrap tag 0.4.3 pushed."
+          fi
+      - name: Resolve previous release tag
+        id: previous_tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Prefer the latest *published* release: its assets are guaranteed
+          # to exist for the "download prebuilt" shortcut. Fall back to the
+          # newest pure-SemVer tag when no release exists yet.
+          PREV=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if [ -z "$PREV" ]; then
+            PREV=$(git ls-remote --tags origin \
+              | grep -oE 'refs/tags/[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sed 's|refs/tags/||' | sort -V | tail -1)
+          fi
+          echo "Using previous release/tag: $PREV"
+          echo "previous_tag=$PREV" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Install dependencies
+        run: uv sync --dev
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Compute next version (PSR dry-run)
+        id: psr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NEXT=$(uv run semantic-release version \
+            --no-commit --no-tag --no-push --no-vcs-release \
+            --print 2>/dev/null || true)
+          if [ -z "$NEXT" ]; then
+            echo "No release to make."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Check if release already exists via GitHub API (more reliable than git ls-remote)
+          if gh release view "$NEXT" > /dev/null 2>&1; then
+            echo "Release $NEXT already exists on GitHub — skipping."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Next version: $NEXT"
+          echo "version=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "tag=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+      - name: Create release commit, tag and GitHub Release
+        if: steps.psr.outputs.release == 'true'
+        env:
+          NEXT: ${{ steps.psr.outputs.version }}
+          GH_TOKEN: ${{ secrets.PAT || github.token }}
+        run: |
+          # Run PSR for real — commit, tag, push version files
+          PSR_OUTPUT=$(uv run semantic-release version 2>&1) || true
+          echo "$PSR_OUTPUT"
+          # If PSR decided no release, bail out
+          if echo "$PSR_OUTPUT" | grep -q 'No release will be made'; then
+            echo "PSR decided no release — aborting."
+            exit 1
+          fi
+          # Pull latest master first to avoid non-fast-forward rejection
+          git pull --rebase origin master
+          git push origin master
+          # Only create release if it doesn't already exist
+          if ! gh release view "$NEXT" > /dev/null 2>&1; then
+            git push origin "$NEXT"
+            gh release create "$NEXT" \
+              --title "v$NEXT" \
+              --generate-notes
+          else
+            echo "Release $NEXT already exists — skipping gh release create."
+          fi
+
+  changes:
+    needs: release-version
+    if: needs.release-version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      goneonize: ${{ steps.filter.outputs.goneonize }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+        id: filter
+        with:
+          base: ${{ needs.release-version.outputs.previous_tag }}
+          filters: |
+            goneonize:
+              - 'goneonize/**'
+              - '!goneonize/version.go'
+
+  android:
+    needs: [release-version, changes]
+    if: needs.release-version.outputs.release == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release-version.outputs.tag }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '^1.25'
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Install Protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          version: "36.0"
+          repo-token: ${{ secrets.PAT }}
+      - name: Install protoc-gen-go
+        run: go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+      - name: install deps
+        run: uv sync --dev
+      - name: Download prebuilt libraries (goneonize unchanged)
+        if: needs.changes.outputs.goneonize != 'true'
+        run: |
+          mkdir LIBS
+          BASE="https://github.com/${{ github.repository }}/releases/download/${{ needs.release-version.outputs.previous_tag }}"
+          for f in neonize-android-arm64.so neonize-android-arm.so neonize-android-amd64.so neonize-android-386.so; do
+            curl -fsSL -o "LIBS/$f" "$BASE/$f"
+          done
+      - name: Build Android shared libraries (goneonize changed)
+        if: needs.changes.outputs.goneonize == 'true'
+        run: |
+          mkdir LIBS
+          export CGO_ENABLED=1
+          wget -q https://dl.google.com/android/repository/android-ndk-r26b-linux.zip
+          unzip -q android-ndk-r26b-linux.zip
+          export ANDROID_NDK_HOME=$(pwd)/android-ndk-r26b
+          export PATH=$PATH:$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+
+          # ARM64 / AARCH64
+          export CC=$(which aarch64-linux-android28-clang)
+          export CXX=$(which aarch64-linux-android28-clang++)
+          export GOOS=android GOARCH=arm64
+          uv run task build proto
+          uv run task build goneonize
+          mv neonize/*.so LIBS/
+
+          # ARM
+          export CC=$(which armv7a-linux-androideabi28-clang)
+          export CXX=$(which armv7a-linux-androideabi28-clang++)
+          export GOOS=android GOARCH=arm
+          uv run task build goneonize
+          mv neonize/*.so LIBS/
+
+          # AMD64 / x86_64
+          export CC=$(which x86_64-linux-android28-clang)
+          export CXX=$(which x86_64-linux-android28-clang++)
+          export GOOS=android GOARCH=amd64
+          uv run task build goneonize
+          mv neonize/*.so LIBS/
+
+          # 386 / i686
+          export CC=$(which i686-linux-android28-clang)
+          export CXX=$(which i686-linux-android28-clang++)
+          export GOOS=android GOARCH=386
+          uv run task build goneonize
+          mv neonize/*.so LIBS/
+      - name: Build wheels
+        run: |
+          for arch in arm64 arm amd64 386; do
+            cp "LIBS/neonize-android-$arch.so" neonize/
+            export GOOS=android GOARCH="$arch"
+            unset CC CXX NEONIZE_LIBC
+            uv build --wheel
+            uv run task repack
+            rm -f neonize/neonize-*
+            mv dist/*.whl LIBS/
+          done
+      - name: Upload Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Android
+          path: LIBS/*
+
+  cross:
+    # Unified cross-compilation via zig cc:
+    # - Windows (amd64/arm64/386)
+    # - Linux glibc 2.28 / manylinux_2_28 (amd64/arm64/386/s390x + riscv64 .so)
+    # Note: musl is omitted because Go -buildmode=c-shared emits STATIC_TLS
+    # relocations which musl's dynamic linker forbids in dlopen().
+    needs: [release-version, changes]
+    if: needs.release-version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release-version.outputs.tag }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '^1.25'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Install Protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          version: "36.0"
+          repo-token: ${{ secrets.PAT }}
+      - name: Install protoc-gen-go
+        run: go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+      - name: Install Python dependencies
+        run: uv sync --dev
+      - name: Shared library targets
+        id: targets
+        run: |
+          echo 'wheel_libs=windows-amd64.dll windows-arm64.dll windows-386.dll linux-amd64.so linux-arm64.so linux-386.so linux-s390x.so' >> "$GITHUB_OUTPUT"
+          echo 'extra_libs=linux-riscv64.so' >> "$GITHUB_OUTPUT"
+      - name: Download prebuilt libraries (goneonize unchanged)
+        if: needs.changes.outputs.goneonize != 'true'
+        run: |
+          mkdir -p LIBS
+          BASE="https://github.com/${{ github.repository }}/releases/download/${{ needs.release-version.outputs.previous_tag }}"
+          for f in ${{ steps.targets.outputs.wheel_libs }} ${{ steps.targets.outputs.extra_libs }}; do
+            curl -fsSL -o "LIBS/neonize-$f" "$BASE/neonize-$f"
+          done
+      - name: Build shared libraries (goneonize changed)
+        if: needs.changes.outputs.goneonize == 'true'
+        run: |
+          mkdir -p LIBS
+          export CGO_ENABLED=1
+          uv run task build proto
+
+          build_target() {
+            local goos="$1" goarch="$2" cc_target="$3" libc="${4:-}"
+            export GOOS="$goos" GOARCH="$goarch"
+            export CC="zig cc -target $cc_target"
+            export CXX="zig c++ -target $cc_target"
+            if [ -n "$libc" ]; then
+              export NEONIZE_LIBC="$libc"
+            else
+              unset NEONIZE_LIBC
+            fi
+            uv run task build goneonize
+            mv neonize/neonize-* LIBS/
+          }
+
+          # Windows
+          build_target windows amd64 x86_64-windows
+          build_target windows arm64 aarch64-windows
+          build_target windows 386   x86-windows
+
+          # Linux glibc (pinned to glibc 2.28 for manylinux_2_28 compatibility)
+          build_target linux amd64   x86_64-linux-gnu.2.28  glibc
+          build_target linux arm64   aarch64-linux-gnu.2.28 glibc
+          build_target linux 386     x86-linux-gnu.2.28     glibc
+          build_target linux s390x   s390x-linux-gnu.2.28   glibc
+          build_target linux riscv64 riscv64-linux-gnu.2.27 glibc
+      - name: Verify ELF GLIBC symbol versions (<= 2.28)
+        if: needs.changes.outputs.goneonize == 'true'
+        run: |
+          python3 - <<'EOF'
+          import pathlib, re, subprocess, sys
+
+          max_allowed = (2, 28)
+          failed = False
+          for so in sorted(pathlib.Path("LIBS").glob("neonize-linux-*.so")):
+              if "musl" in so.name:
+                  continue
+              out = subprocess.check_output(["readelf", "-V", str(so)], text=True)
+              versions = set(re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", out))
+              parsed = sorted(tuple(map(int, v.split("."))) for v in versions)
+              highest = parsed[-1] if parsed else (0, 0)
+              print(f"{so.name}: max GLIBC = {'.'.join(map(str, highest))}")
+              if highest[:2] > max_allowed:
+                  print(f"ERROR: {so.name} requires GLIBC_{'.'.join(map(str, highest))} > 2.28", file=sys.stderr)
+                  failed = True
+          if failed:
+              sys.exit(1)
+          EOF
+      - name: Build wheels
+        run: |
+          for t in ${{ steps.targets.outputs.wheel_libs }}; do
+            cp "LIBS/neonize-$t" neonize/
+            unset CC CXX NEONIZE_LIBC
+            if [[ "$t" == linux-musl-* ]]; then
+              export GOOS="linux"
+              export NEONIZE_LIBC="musl"
+              arch="${t#linux-musl-}"
+            else
+              export GOOS="${t%%-*}"
+              if [ "$GOOS" = "linux" ]; then
+                export NEONIZE_LIBC="glibc"
+              fi
+              arch="${t#*-}"
+            fi
+            export GOARCH="${arch%.*}"
+            uv build --wheel
+            uv run task repack
+            rm -f neonize/neonize-*
+            mv dist/*.whl LIBS/
+          done
+      - name: Smoke test Linux wheels in Debian Bullseye (glibc 2.31) and Bookworm (glibc 2.36)
+        run: |
+          DEBIAN_WHL=$(ls LIBS/neonize-*-py3-none-manylinux_2_28_x86_64.whl)
+
+          for img in python:3.12-slim-bullseye python:3.12-slim-bookworm; do
+            docker run --rm -v "$PWD/LIBS:/wheels:ro" "$img" \
+              sh -c "apt-get update -qq && apt-get install -y -qq --no-install-recommends libmagic1 >/dev/null && pip install -q --no-cache-dir /wheels/$(basename "$DEBIAN_WHL") && python -c 'import neonize; from neonize._binder import gocode; print(\"$img ok:\", gocode.GetVersion().decode())'"
+          done
+      - name: Upload Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Cross
+          path: LIBS/*
+
+  darwin:
+    needs: [release-version, changes]
+    if: needs.release-version.outputs.release == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release-version.outputs.tag }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '^1.25'
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Install Protoc
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+        with:
+          version: "36.0"
+          repo-token: ${{ secrets.PAT }}
+      - name: Install protoc-gen-go
+        run: go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+      - name: install deps
+        run: uv sync --dev
+      - name: Shared library targets
+        id: targets
+        run: echo 'libs=darwin-amd64.dylib darwin-arm64.dylib' >> "$GITHUB_OUTPUT"
+      - name: Download prebuilt libraries (goneonize unchanged)
+        if: needs.changes.outputs.goneonize != 'true'
+        run: |
+          mkdir LIBS
+          BASE="https://github.com/${{ github.repository }}/releases/download/${{ needs.release-version.outputs.previous_tag }}"
+          for f in ${{ steps.targets.outputs.libs }}; do
+            curl -fsSL -o "LIBS/neonize-$f" "$BASE/neonize-$f"
+          done
+      - name: Build shared libraries (goneonize changed)
+        if: needs.changes.outputs.goneonize == 'true'
+        run: |
+          mkdir LIBS
+          export PATH="/Users/runner/.local/bin:$PATH"
+
+          # AMD64 / x86_64
+          export CGO_ENABLED=1 GOOS=darwin GOARCH=amd64
+          export CC=$(which clang)
+          export CXX=$(which clang++)
+          uv run task build proto
+          uv run task build goneonize
+          mv neonize/*.dylib LIBS/
+
+          # ARM64 / AARCH64
+          export GOOS=darwin GOARCH=arm64
+          uv run task build goneonize
+          mv neonize/*.dylib LIBS/
+      - name: Build wheels
+        run: |
+          for t in ${{ steps.targets.outputs.libs }}; do
+            arch="${t##*-}"
+            cp "LIBS/neonize-$t" neonize/
+            export CGO_ENABLED=1 GOOS=darwin GOARCH="${arch%.*}"
+            unset CC CXX
+            uv build --wheel
+            uv run task repack
+            rm -f neonize/neonize-*
+            mv dist/*.whl LIBS/
+          done
+      - name: Upload Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Darwin
+          path: LIBS/*
+
+  publish:
+    needs: [release-version, changes, android, cross, darwin]
+    if: needs.release-version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release-version.outputs.tag }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          merge-multiple: true
+          path: sharedlib
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: sharedlib/*
+      - name: Upload shared libraries & wheels to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lah sharedlib
+          gh release upload "${{ needs.release-version.outputs.tag }}" sharedlib/* -R "${{ github.repository }}" --clobber
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Publish to PyPI
+        if: env.UV_PUBLISH_TOKEN != ''
+        run: |
+          uv publish sharedlib/*.whl
