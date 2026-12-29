@@ -12,7 +12,7 @@ from .utils.platform import generated_name
 # treats the session as WhatsApp Web -- which is the bug this fork exists to
 # fix. Keep this URL and __GONEONIZE_VERSION__ in step with the release that
 # carries the patched .so.
-__GONEONIZE_VERSION__ = "0.4.4"
+__GONEONIZE_VERSION__ = "0.4.5"
 __GIT_RELEASE_URL__ = "https://github.com/skeptikal076/apex-neonize"
 
 
