@@ -141,9 +141,16 @@ jobs:
       # cross and darwin, leaving the release with zero assets and the
       # download URL in neonize/download.py with nothing to fetch.
       #
-      # Diff the two revisions directly instead. If the comparison cannot run
-      # (no previous tag, unknown ref), report goneonize as changed so the
-      # libraries are built -- a missing signal must produce a build, not a
+      # Diff the two revisions directly instead. Two things force a rebuild:
+      #
+      #   * goneonize/** changed (version.go excluded -- the release job rewrites
+      #     that file every time, and it must not count as a change);
+      #   * the previous release has no shared-library assets to download.
+      #     Releases 0.4.4 and 0.4.5 have none, because the build jobs were
+      #     skipped on the runs that created them. "Unchanged" means "copy the
+      #     libraries from last time", and there is nothing to copy.
+      #
+      # Default to building: a missing signal must produce a build, not a
       # skipped one.
       - name: Detect goneonize changes
         id: filter
@@ -155,7 +162,15 @@ jobs:
             if git diff --name-only "$BASE" HEAD -- goneonize ':!goneonize/version.go' | grep -q .; then
               changed=true
             else
-              changed=false
+              # No source change. Reuse the previous release's libraries only
+              # if that release actually has one; otherwise build.
+              if curl -fsSLI -o /dev/null \
+                "https://github.com/${{ github.repository }}/releases/download/$BASE/neonize-linux-arm64.so"; then
+                changed=false
+              else
+                echo "previous release $BASE has no neonize-linux-arm64.so -- rebuilding"
+                changed=true
+              fi
             fi
           fi
           echo "goneonize changed since ${BASE:-<none>}: $changed"
