@@ -63,8 +63,12 @@ allow_zero_version = true
 major_on_zero = false
 commit_parser = "conventional"
 
-[tool.semantic_release.branches.master]
-match = "(master)"
+# This fork publishes from main. Upstream matches "(master)", which this repo
+# does not have, so semantic-release saw every push as "not a release branch"
+# and no release was ever created -- leaving the download URL in
+# neonize/download.py with nothing to fetch.
+[tool.semantic_release.branches.main]
+match = "(main)"
 prerelease = false
 prerelease_token = "rc"
 
