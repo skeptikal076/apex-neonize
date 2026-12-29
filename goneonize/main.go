@@ -814,6 +814,12 @@ func Neonize(db *C.char, id *C.char, JIDByte *C.uchar, JIDSize C.int, newDevice 
 		return C.CString(err_device.Error())
 	}
 	proto.Merge(store.DeviceProps, &deviceProps)
+
+	// Present as an Android phone instead of WhatsApp Web, when enabled. This
+	// must happen before the client is created, and it must not touch the
+	// version triple or DeviceProps.platformType -- see device_identity.go.
+	applyPhoneIdentity()
+
 	clientLog := utils.NewLogger("Client", C.GoString(logLevel), utils.Callback(logCb))
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 	setClient(uuid, client)
