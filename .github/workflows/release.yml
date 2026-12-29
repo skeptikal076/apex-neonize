@@ -135,14 +135,31 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+      # dorny/paths-filter failed here with git exit 128: it resolves `base`
+      # locally, and previous_tag came from `gh release latest`, which on the
+      # 0.4.4 run was the bootstrap tag 0.4.3. That failure skipped android,
+      # cross and darwin, leaving the release with zero assets and the
+      # download URL in neonize/download.py with nothing to fetch.
+      #
+      # Diff the two revisions directly instead. If the comparison cannot run
+      # (no previous tag, unknown ref), report goneonize as changed so the
+      # libraries are built -- a missing signal must produce a build, not a
+      # skipped one.
+      - name: Detect goneonize changes
         id: filter
-        with:
-          base: ${{ needs.release-version.outputs.previous_tag }}
-          filters: |
-            goneonize:
-              - 'goneonize/**'
-              - '!goneonize/version.go'
+        env:
+          BASE: ${{ needs.release-version.outputs.previous_tag }}
+        run: |
+          changed=true
+          if [ -n "$BASE" ] && git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+            if git diff --name-only "$BASE" HEAD -- goneonize ':!goneonize/version.go' | grep -q .; then
+              changed=true
+            else
+              changed=false
+            fi
+          fi
+          echo "goneonize changed since ${BASE:-<none>}: $changed"
+          echo "goneonize=$changed" >> "$GITHUB_OUTPUT"
 
   android:
     needs: [release-version, changes]
