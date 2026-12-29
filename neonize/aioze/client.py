@@ -173,7 +173,6 @@ from ..proto.Neonize_pb2 import (
 )
 from ..proto.waCommon.WACommon_pb2 import MessageKey
 from ..proto.waCompanionReg.WAWebProtobufsCompanionReg_pb2 import DeviceProps
-from ..utils.device import build_device_props
 from ..proto.waConsumerApplication.WAConsumerApplication_pb2 import ConsumerApplication
 from ..proto.waE2E.WAWebProtobufsE2E_pb2 import (
     AlbumMessage,
@@ -203,6 +202,7 @@ from ..utils.calc import (
     get_sidecar_from_upload,
     original_sticker,
 )
+from ..utils.device import build_device_props
 from ..utils.enum import (
     BlocklistAction,
     ChatPresence,
@@ -4212,9 +4212,7 @@ class NewAClient:
         # skips this device for view-once and own-account payloads and the
         # media is lost before it can be downloaded.
         deviceprops = (
-            build_device_props()
-            if self.device_props is None
-            else self.device_props
+            build_device_props() if self.device_props is None else self.device_props
         ).SerializeToString()
 
         jidbuf_size = 0

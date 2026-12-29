@@ -202,13 +202,13 @@ from .utils import (
     log_whatsmeow,
     validate_link,
 )
-from .utils.device import build_device_props
 from .utils.calc import (
     AspectRatioMethod,
     auto_sticker,
     get_sidecar_from_upload,
     original_sticker,
 )
+from .utils.device import build_device_props
 from .utils.enum import (
     BlocklistAction,
     ChatPresence,
@@ -4121,9 +4121,7 @@ class NewClient:
         # read or downloaded. A phone identity is the sane default; callers
         # can still override it via ``props`` or ``NEONIZE_UA_PLATFORM``.
         deviceprops = (
-            build_device_props()
-            if self.device_props is None
-            else self.device_props
+            build_device_props() if self.device_props is None else self.device_props
         ).SerializeToString()
 
         jidbuf_size = 0
