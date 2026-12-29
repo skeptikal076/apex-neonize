@@ -94,12 +94,47 @@ pip install git+https://github.com/skeptikal076/apex-neonize.git@main
 or pin it in `requirements.txt`:
 
 ```
-apex-neonize @ git+https://github.com/skeptikal076/apex-neonize.git@main
+neonize @ git+https://github.com/skeptikal076/apex-neonize.git@main
+```
+
+Pin a commit rather than a branch for a production bot, so an upstream pull
+cannot move underneath a running deploy:
+
+```
+neonize @ git+https://github.com/skeptikal076/apex-neonize.git@<sha>
 ```
 
 The distribution name is unchanged (`neonize`) so existing imports keep
 working. If a fork needs to install side by side with upstream, rename it in
 `pyproject.toml` first.
+
+### The native library is downloaded, so the download must point here
+
+The wheel is `py3-none-any` and ships **no** `.so`. On first import
+`neonize/_binder.py` sees the missing binary and calls `download()`, which
+fetches `neonize-linux-<arch>.so` from the GitHub release named in
+`neonize/download.py`:
+
+```python
+__GONEONIZE_VERSION__ = "0.15.1"
+__GIT_RELEASE_URL__ = "https://github.com/skeptikal076/apex-neonize"
+```
+
+Both of those used to point at upstream (`krypton-byte/neonize`, `0.15.0`).
+That meant a fresh deploy installed **this** fork's Python layer and
+**upstream's** Go core, which has no `applyPhoneIdentity()`. The session then
+registers as WhatsApp Web and view-once quietly stops working — the exact bug
+the fork exists to fix, reintroduced by the installer.
+
+A release therefore has to be published for the version in
+`__GONEONIZE_VERSION__`, with the patched `.so` attached. The release workflow
+does that on push to `main` (it used to watch `master`, which this repo does not
+use, so nothing was ever published).
+
+If the `.so` on disk reports a different `GetVersion()` than
+`__GONEONIZE_VERSION__`, `_binder.py` deletes it and re-downloads rather than
+failing. A mismatch means the binary is stale or is not ours, and both are
+fixed by fetching the right one.
 
 ## Rebuilding the Go core
 
@@ -108,11 +143,16 @@ needs it:
 
 ```sh
 cd goneonize
-go build -buildmode=c-shared -o ../neonize/neonize-linux-arm64.so
+CGO_ENABLED=1 go build -buildmode=c-shared -ldflags=-s -o ../neonize/neonize-linux-arm64.so .
 ```
 
-Nothing in this fork currently requires that. Every change so far is in the
-Python layer, and the prebuilt `.so` from `0.15.0` works as-is.
+Build the **package** (`.`), not `main.go`. Upstream's own `tools/goneonize.py`
+passes `main.go`, which omits `spr.go` and fails with `undefined: getClient`.
+
+This fork does require it: `applyPhoneIdentity()` lives in
+`goneonize/device_identity.go` and only takes effect when compiled into the
+`.so`. See `DEVICE-IDENTITY.md` for the patch itself, the `NEONIZE_UA_PLATFORM`
+switch, and the two things not to add (both cause `Client outdated (405)`).
 
 ## Staying close to upstream
 

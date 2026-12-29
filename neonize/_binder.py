@@ -43,10 +43,26 @@ def load_goneonize():
             gocode.GetVersion.restype = ctypes.c_char_p
             loaded_version = gocode.GetVersion().decode()
             if loaded_version != __GONEONIZE_VERSION__:
+                # A stale binary from a previous install (or a stock one that
+                # was never ours) is the exact failure this fork has to avoid:
+                # the Python layer would be patched and the Go core would not.
+                # Replace it here instead of making the operator do it by hand.
+                # Delete first: on Linux an already-dlopen'd .so keeps the old
+                # inode, and the next attempt would otherwise re-open the file
+                # that is still being written over.
+                _log.warning(
+                    "goneonize version mismatch: found %s, expected %s -- replacing %s",
+                    loaded_version,
+                    __GONEONIZE_VERSION__,
+                    binary_path.name,
+                )
+                try:
+                    binary_path.unlink()
+                except OSError:
+                    pass
                 raise RuntimeError(
                     f"goneonize version mismatch: found {loaded_version}, "
-                    f"expected {__GONEONIZE_VERSION__}. "
-                    f"Delete {binary_path} and re-run to re-download."
+                    f"expected {__GONEONIZE_VERSION__}"
                 )
             _log.debug("loaded goneonize %s (attempt %d)", loaded_version, attempt)
             return gocode

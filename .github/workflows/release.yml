@@ -18,7 +18,7 @@ name: Release
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -111,9 +111,9 @@ jobs:
             echo "PSR decided no release — aborting."
             exit 1
           fi
-          # Pull latest master first to avoid non-fast-forward rejection
-          git pull --rebase origin master
-          git push origin master
+          # Pull latest main first to avoid non-fast-forward rejection
+          git pull --rebase origin main
+          git push origin main
           # Only create release if it doesn't already exist
           if ! gh release view "$NEXT" > /dev/null 2>&1; then
             git push origin "$NEXT"
