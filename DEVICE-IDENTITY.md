@@ -96,7 +96,7 @@ release and **overwrites whatever is there**, including a patched binary.
 Keep a copy of the patched `.so` outside `site-packages`, and compare md5 after
 any reinstall.
 
-## Ordering
+## Propagation lag after pairing
 
 The identity is read when the session is created. Pairing with
 `NEONIZE_UA_PLATFORM=android` already set stamps the session as a phone. The
@@ -106,6 +106,19 @@ sequence that was used and verified:
 2. Clear the session store so a fresh pair happens.
 3. Start: `pairing_mode` → `pairing_complete` → `identity_ready`, no 405.
 
+**Then wait.** After a fresh pair, messages from *other* senders are not
+delivered to the new device for a while. The session itself looks healthy — no
+`unavailable_payload`, no errors — but inbound from other people is simply
+absent, and the bot's own messages (which the phone encrypts against the known
+device list) still arrive.
+
+That gap is long enough to look like a broken patch. It was, for about 40
+minutes in the first verified run. Do not re-pair, do not revert, do not change
+anything. The test that distinguishes it from a real failure is a **plain text
+message from another member**: if plain text also fails to arrive, the device
+list has not propagated yet. If plain text arrives and view-once does not, that
+is a real failure.
+
 Log lines confirming success:
 
 ```
@@ -113,6 +126,9 @@ event=device_props platform=16 os=Android version=2.26.1
 event=pairing_complete
 event=identity_ready
 ```
+
+and afterwards, `msg_trace` lines with `from_me=False` for other senders, and
+`#vv` returning the media instead of `vv_empty_payload`.
 
 ## Rebuilding
 
